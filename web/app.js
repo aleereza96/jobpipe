@@ -5,6 +5,8 @@ const state = {view:'jobs', filter:'shortlisted', search:'', offset:0, jobs:[], 
 const labels = {shortlisted:'Shortlisted',applied:'Applied',skipped:'Skipped',low_score:'Low match',needs_review:'Needs eligibility review'};
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let toastTimer;
+let jobCvEditor = null;
+let jobCvOpenCounter = 0;
 function toast(message, error=false){$('#toast').textContent=message;$('#toast').className='toast'+(error?' error':'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.add('hidden'),6500);}
 async function api(path, data){const options=data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Jobpipe':'1'},body:JSON.stringify(data)};const response=await fetch(path,options);const result=await response.json();if(!response.ok)throw new Error(result.error||'Something went wrong');return result;}
 function safely(fn){return async event=>{try{await fn(event);}catch(error){toast(error.message,true);}};}
@@ -18,8 +20,8 @@ async function loadSettings(){const data=await api('/api/settings');state.config
 async function showView(view){if(!['jobs','followups','inbox','boards','alerts','agents','cv','settings'].includes(view))view='jobs';state.view=view;$$('.view').forEach(el=>el.classList.add('hidden'));$('#'+view+'-view').classList.remove('hidden');$$('.nav').forEach(el=>el.classList.toggle('active',el.dataset.view===view));$('#crumb').textContent={jobs:'Opportunities',followups:'Follow-ups',inbox:'Add a posting',agents:'Agents',alerts:'Job alerts',boards:'Job sources',cv:'My CV',settings:'Preferences'}[view];history.replaceState(null,'','#'+view);if(['jobs','followups'].includes(view))await loadJobs();if(view==='boards')await loadBoards();if(view==='alerts')await loadAlerts();if(view==='agents')await loadAgents();if(['cv','settings'].includes(view))await loadSettings();}
 function setFilter(filter){state.filter=filter;state.offset=0;$$('.tabs button').forEach(b=>b.classList.toggle('selected',b.dataset.filter===filter));return showView('jobs');}
 function markdown(text){const container=document.createElement('div');for(const line of text.split('\n')){if(!line.trim())continue;const h=line.match(/^(#{1,3})\s+(.+)/);const p=document.createElement(h?(h[1].length===1?'h3':'h'+h[1].length):'p');if(h&&h[1].length===1)p.className='draft-title';p.textContent=h?h[2]:line;container.append(p);}return container.innerHTML;}
-async function openJob(id){const job=state.jobs.find(j=>j.id===id);if(!job)return;state.detail=job;const a=job.analysis||{};const url=safeLink(job.url);const list=(title,values)=>Array.isArray(values)&&values.length?`<h3>${title}</h3><ul>${values.map(x=>`<li>${escapeHTML(x)}</li>`).join('')}</ul>`:'';$('#job-detail').innerHTML=`<span class="score ${job.score<70?'low':''}">${escapeHTML(job.score)}<small>/100 AI FIT</small></span><h1 id="detail-title">${escapeHTML(job.title)}</h1><p class="meta">${escapeHTML(job.company)} · ${escapeHTML(job.location||'Location not listed')}</p><div class="detail-actions">${url?`<a class="primary" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">Open posting ↗</a>`:''}${job.status==='shortlisted'?'<button class="secondary" id="mark-applied">Mark as applied</button>':''}${job.status==='applied'?`<span class="status applied">Applied ${escapeHTML(date(job.applied_at))} · Follow-up ${escapeHTML(date(job.follow_up_at))}</span>`:''}</div><div class="analysis-box"><h2>Why this could fit</h2><p>${escapeHTML(a.summary||a.skip||'This posting was filtered before AI scoring.')}</p>${list('Matches',a.matches)}${list('Gaps to consider',a.gaps)}${a.visa_or_relocation_signal?`<p>Visa / relocation signal: ${escapeHTML(a.visa_or_relocation_signal)}</p>`:''}</div><div class="draft-header"><h2>Your application draft</h2><button id="copy-draft" class="subtle-button hidden">Copy draft</button><button id="generate-cv-pdf" class="subtle-button hidden">Generate tailored CV PDF</button></div><div id="draft-content" class="draft loading">Loading draft…</div>`;$('#job-drawer').classList.remove('hidden');$('#drawer-backdrop').classList.remove('hidden');document.body.style.overflow='hidden';$('#close-drawer').focus();const data=await api('/api/draft?'+new URLSearchParams({id}));if(state.detail?.id!==id)return;state.draft=data.text;$('#draft-content').classList.remove('loading');$('#draft-content').innerHTML=data.text?markdown(data.text):empty('No draft for this role','Drafts are created after fit and eligibility checks pass.');$('#copy-draft').classList.toggle('hidden',!data.text);$('#generate-cv-pdf').classList.toggle('hidden',!data.text);}
-function closeDrawer(){$('#job-drawer').classList.add('hidden');$('#drawer-backdrop').classList.add('hidden');document.body.style.overflow='';const id=state.detail?.id;state.detail=null;const button=$$('[data-job]').find(el=>el.dataset.job===id);button?.focus();}
+async function openJob(id){const opening=jobCvOpenCounter;const job=state.jobs.find(j=>j.id===id);if(!job)return;state.detail=job;const a=job.analysis||{};const url=safeLink(job.url);const list=(title,values)=>Array.isArray(values)&&values.length?`<h3>${title}</h3><ul>${values.map(x=>`<li>${escapeHTML(x)}</li>`).join('')}</ul>`:'';$('#job-detail').innerHTML=`<span class="score ${job.score<70?'low':''}">${escapeHTML(job.score)}<small>/100 AI FIT</small></span><h1 id="detail-title">${escapeHTML(job.title)}</h1><p class="meta">${escapeHTML(job.company)} · ${escapeHTML(job.location||'Location not listed')}</p><div class="detail-actions">${url?`<a class="primary" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">Open posting ↗</a>`:''}${job.status==='shortlisted'?'<button class="secondary" id="mark-applied">Mark as applied</button>':''}${job.status==='applied'?`<span class="status applied">Applied ${escapeHTML(date(job.applied_at))} · Follow-up ${escapeHTML(date(job.follow_up_at))}</span>`:''}</div><div class="analysis-box"><h2>Why this could fit</h2><p>${escapeHTML(a.summary||a.skip||'This posting was filtered before AI scoring.')}</p>${list('Matches',a.matches)}${list('Gaps to consider',a.gaps)}${a.visa_or_relocation_signal?`<p>Visa / relocation signal: ${escapeHTML(a.visa_or_relocation_signal)}</p>`:''}</div><div class="draft-header"><h2>Your application draft</h2><button id="copy-draft" class="subtle-button hidden">Copy draft</button><button id="generate-cv-pdf" class="subtle-button hidden">Generate tailored CV PDF</button></div><div id="draft-content" class="draft loading">Loading draft…</div>`;$('#job-drawer').classList.remove('hidden');$('#drawer-backdrop').classList.remove('hidden');document.body.style.overflow='hidden';$('#close-drawer').focus();const data=await api('/api/draft?'+new URLSearchParams({id}));if(state.detail?.id!==id||opening!==jobCvOpenCounter)return;state.draft=data.text;$('#draft-content').classList.remove('loading');$('#draft-content').innerHTML=data.text?markdown(data.text):empty('No draft for this role','Drafts are created after fit and eligibility checks pass.');$('#copy-draft').classList.toggle('hidden',!data.text);$('#generate-cv-pdf').classList.toggle('hidden',!data.text&&!data.has_job_cv);}
+function closeDrawer(){if(!canLeaveJobCv())return;jobCvOpenCounter++;jobCvEditor=null;$('#job-drawer').classList.add('hidden');$('#drawer-backdrop').classList.add('hidden');document.body.style.overflow='';const id=state.detail?.id;state.detail=null;const button=$$('[data-job]').find(el=>el.dataset.job===id);button?.focus();}
 async function refreshLiveResults(running, now = Date.now()) {
   if (!running || state.liveRefreshBusy || now - state.liveRefreshAt < 10000) return;
   state.liveRefreshBusy = true;
@@ -255,7 +257,7 @@ document.addEventListener('click', safely(async event => {
   }
 }));
 document.addEventListener('click',safely(async event=>{const button=event.target.closest('[data-job]');if(button)await openJob(button.dataset.job);if(event.target.id==='copy-draft'){await navigator.clipboard.writeText(state.draft);toast('Draft copied. Review the details before using it.');}if(event.target.id==='mark-applied'){const id=state.detail.id;await api('/api/applied',{id});toast('Marked applied. Follow-up set for seven days from now.');await loadStats();await loadJobs();closeDrawer();}}));
-$('#close-drawer').addEventListener('click',closeDrawer);$('#drawer-backdrop').addEventListener('click',closeDrawer);document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer();if(e.key==='Tab'&&!$('#job-drawer').classList.contains('hidden')){const items=[...$('#job-drawer').querySelectorAll('button:not([disabled]),a[href]')].filter(el=>!el.classList.contains('hidden'));const first=items[0],last=items.at(-1);if(e.shiftKey&&document.activeElement===first){last.focus();e.preventDefault();}else if(!e.shiftKey&&document.activeElement===last){first.focus();e.preventDefault();}}});
+$('#close-drawer').addEventListener('click',closeDrawer);$('#drawer-backdrop').addEventListener('click',closeDrawer);document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer();if(e.key==='Tab'&&!$('#job-drawer').classList.contains('hidden')){const items=[...$('#job-drawer').querySelectorAll('button:not([disabled]),a[href],textarea,summary')].filter(el=>!el.classList.contains('hidden'));const first=items[0],last=items.at(-1);if(e.shiftKey&&document.activeElement===first){last.focus();e.preventDefault();}else if(!e.shiftKey&&document.activeElement===last){first.focus();e.preventDefault();}}});
 $$('.start-search').forEach(b=>b.addEventListener('click',safely(async()=>{b.disabled=true;try{await api('/api/run/start',{});$('#activity-panel').classList.remove('hidden');await pollRun();toast('Search started. You can keep browsing.');}finally{b.disabled=['running','stopping'].includes(state.run);}})));
 $('#show-activity').addEventListener('click',()=>$('#activity-panel').classList.toggle('hidden'));$('#close-activity').addEventListener('click',()=>$('#activity-panel').classList.add('hidden'));$('#stop-search').addEventListener('click',safely(async()=>{await api('/api/run/stop',{});await pollRun();toast('Stopping the search. Completed jobs are saved.');}));
 $('#inbox-form').addEventListener('submit',safely(async e=>{e.preventDefault();const b=e.target.querySelector('button[type=submit]');b.disabled=true;try{await api('/api/inbox',Object.fromEntries(new FormData(e.target)));e.target.reset();toast('Posting added. Start a search to score it.');}finally{b.disabled=false;}}));
@@ -389,8 +391,11 @@ setInterval(()=>pollRun().catch(()=>{}),2500);
 
 const originalOpenJob = openJob;
 openJob = async function(id) {
+ if(!state.jobs.some(job=>job.id===id)||!canLeaveJobCv())return;
+ const opening=++jobCvOpenCounter;jobCvEditor=null;
  await originalOpenJob(id);
- if(state.detail?.id!==id)return;
+ if(state.detail?.id!==id||opening!==jobCvOpenCounter)return;
+ mountJobCv(id);
  const a=state.detail.analysis||{};
  const section=document.createElement('section');
  section.innerHTML='<p>'+escapeHTML(Object.entries(a.agents||{}).map(([stage,agent])=>stage+': '+agent.name+' v'+agent.version).join(' · '))+'</p><h2>Eligibility and evidence</h2><p>'+escapeHTML(a.eligibility?.status||'Not assessed — run a new search')+'</p>'+
@@ -614,3 +619,91 @@ $('#recheck-filters').addEventListener('click', safely(async () => {
     await loadStats(); await loadJobs();
   } finally { button.disabled=false; }
 }));
+
+function canLeaveJobCv() {
+  if (!jobCvEditor) return true;
+  if (jobCvEditor.saving) { toast('Please wait for this CV to finish saving.'); return false; }
+  return !(jobCvEditor.dirty || jobCvEditor.proposal || jobCvEditor.generating) || confirm('Leave this job and discard unsaved CV changes or proposals?');
+}
+window.addEventListener('beforeunload', event => {
+  if (jobCvEditor && (jobCvEditor.dirty || jobCvEditor.proposal || jobCvEditor.saving || jobCvEditor.generating)) { event.preventDefault(); event.returnValue=''; }
+});
+function mountJobCv(id) {
+  const section=document.createElement('details');
+  section.className='job-cv';
+  section.innerHTML=`<summary>CV for this job</summary><p>Create a separate Markdown CV for this role. Your base CV stays unchanged, including any original LaTeX file. Review every factual claim before using it.</p><p class="job-cv-status" role="status" aria-live="polite">Open to load your CV.</p><div class="job-cv-fields hidden"><label>Job-specific CV (Markdown)<textarea class="job-cv-text" maxlength="100000" rows="18"></textarea></label><label>What would you like to change?<textarea class="job-cv-prompt" maxlength="6000" rows="4" placeholder="Emphasize transferable frontend experience for this Vue/Nuxt role. Include any real Vue projects you want to add, with their details."></textarea></label><p>The posting guides emphasis; it does not establish experience. AI uses the agent assigned to application drafting.</p><div class="job-cv-actions"><button class="secondary" data-action="generate">Propose CV for this job</button><button class="primary" data-action="save">Save for this job</button><button class="secondary" data-action="download">Download PDF</button><button class="subtle-button" data-action="reset">Use current base CV</button></div><div class="job-cv-proposal hidden"><h3>Review proposed CV</h3><div class="job-cv-notes"></div><div class="draft job-cv-preview"></div><button class="secondary" data-action="apply">Use proposed CV</button><button class="subtle-button" data-action="discard">Discard proposal</button></div></div>`;
+  $('#job-detail .analysis-box').after(section);
+  const editor={id,section,dirty:false,proposal:null,generating:false,saving:false,loaded:false,version:0};
+  jobCvEditor=editor;
+  const text=section.querySelector('.job-cv-text'),promptBox=section.querySelector('.job-cv-prompt'),status=section.querySelector('.job-cv-status');
+  const current=()=>jobCvEditor===editor && state.detail?.id===id;
+  const message=value=>{status.textContent=value;};
+  const refresh=()=>{
+    for(const button of section.querySelectorAll('[data-action]')) {
+      const action=button.dataset.action;
+      button.disabled=editor.working || editor.saving || editor.generating || (action==='generate'&&!editor.description_available);
+    }
+  };
+  const clearProposal=()=>{editor.proposal=null;section.querySelector('.job-cv-proposal').classList.add('hidden');};
+  text.addEventListener('input',()=>{editor.version++;editor.dirty=true;clearProposal();message('Unsaved changes to this job CV.');});
+  promptBox.addEventListener('input',()=>{editor.version++;clearProposal();});
+  section.addEventListener('toggle',async()=>{
+    if(!section.open||editor.loaded||editor.loading)return;
+    editor.loading=true;message('Loading job CV…');
+    try {
+      const data=await api('/api/job-cv?'+new URLSearchParams({id}));
+      if(!current())return;
+      Object.assign(editor,data,{loaded:true,dirty:!data.saved,baseline:data.cv});text.value=data.cv;
+      section.querySelector('.job-cv-fields').classList.remove('hidden');
+      message((data.saved?'Loaded saved job CV.':'Starting from a copy of your base CV. Save it when ready.')+(data.base_changed?' Your base CV has changed; this saved copy is preserved.':'')+(!data.description_available?' No saved job description is available, so AI tailoring is disabled. You can still edit and save manually.':''));refresh();
+    } catch(error) { if(current())message(error.message+' Close and reopen this section to retry.'); }
+    finally {editor.loading=false;}
+  });
+  section.addEventListener('click',async event=>{
+    const button=event.target.closest('[data-action]');if(!button||button.disabled||!editor.loaded)return;
+    const action=button.dataset.action;
+    editor.working=true;refresh();
+    try {
+      if(action==='discard'){clearProposal();return;}
+      if(action==='apply'){
+        if(!editor.proposal)return;
+        text.value=editor.proposal.cv;editor.version++;editor.dirty=true;clearProposal();message('Proposal added to the editor. Review it, then save for this job.');return;
+      }
+      if(action==='reset'){
+        if((editor.dirty||editor.proposal)&&!confirm('Replace the editor contents with your current base CV? Your saved job CV will stay unchanged until you save.'))return;
+        button.disabled=true;
+        const version=editor.version;
+        const data=await api('/api/job-cv?'+new URLSearchParams({id,base:'1'}));
+        if(!current()||editor.version!==version)return;
+        text.value=data.cv;editor.base_fingerprint=data.base_fingerprint;editor.version++;editor.dirty=true;clearProposal();message('Current base CV copied into the editor. Save to replace this job’s copy.');return;
+      }
+      if(action==='generate'){
+        editor.generating=true;clearProposal();refresh();message('Preparing a proposal. This may take a few minutes…');
+        const version=editor.version;
+        const data=await api('/api/job-cv/generate',{id,cv:text.value,prompt:promptBox.value});
+        if(!current())return;
+        if(editor.version!==version){message('Your edits changed while AI was working. The old proposal was discarded; generate again when ready.');return;}
+        editor.proposal=data;
+        section.querySelector('.job-cv-preview').innerHTML=markdown(data.cv);
+        section.querySelector('.job-cv-notes').textContent=(data.notes||[]).join('\n')+(data.agent?.name?'\nPrepared by '+data.agent.name:'');
+        section.querySelector('.job-cv-proposal').classList.remove('hidden');message('Proposal ready. Review it below; your editor and saved CV have not changed.');return;
+      }
+      if(action==='save'){
+        editor.saving=true;refresh();const snapshot=text.value;
+        const data=await api('/api/job-cv/save',{id,cv:snapshot,revision:editor.revision,base_fingerprint:editor.base_fingerprint});
+        if(!current())return;
+        editor.revision=data.revision;editor.baseline=snapshot;editor.dirty=text.value!==snapshot;
+        message(editor.dirty?'Saved. You have additional unsaved edits.':'Saved for this job. Your base CV is unchanged.');
+        $('#generate-cv-pdf')?.classList.remove('hidden');return;
+      }
+      if(action==='download'){
+        button.disabled=true;
+        const response=await fetch('/api/job-cv/download',{method:'POST',headers:{'Content-Type':'application/json','X-Jobpipe':'1'},body:JSON.stringify({id,cv:text.value})});
+        if(!response.ok){const data=await response.json();throw new Error(data.error||'PDF generation failed');}
+        const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download='job-cv.pdf';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+        if(current())message('PDF generated from the editor contents. Downloading does not save changes.');
+      }
+    } catch(error) {if(current())message(error.message);}
+    finally {editor.working=false;editor.generating=false;editor.saving=false;if(current())refresh();}
+  });
+}

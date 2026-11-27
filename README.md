@@ -795,3 +795,13 @@ screenshots or logs.
 Jobpipe is licensed under the [MIT License](LICENSE). You may use, modify, and
 redistribute the software, including commercially, subject to its terms.
 Dependencies and external services retain their own licenses and terms.
+
+### A separate CV for each job
+
+Open a job’s details and expand **CV for this job**. Start from a copy of your base CV, edit it directly, or describe what to emphasize and click **Propose CV for this job**. The AI uses the saved posting and the agent assigned to application drafting. Review the full proposal and its notes, click **Use proposed CV**, then **Save for this job**. Proposals are never saved automatically.
+
+For example, a Vue/Nuxt role can highlight transferable React/Next experience. Add real Vue projects or experience in your request if you have them; the AI is instructed not to replace technologies in your employment history or invent qualifications. Always review its claims.
+
+Each job has its own Markdown copy stored in the `job_cvs` table in the existing SQLite database. Editing it does not modify your base Markdown or LaTeX file, preferences, fit score, or other job CVs. Saved copies survive base CV changes and rescoring; the editor warns when the base has changed. **Use current base CV** resets only the editor until you explicitly save. Concurrent saves from another window are rejected to protect your work.
+
+**Download PDF** generates a standard-layout PDF from the editor only when clicked, including unsaved edits, without calling AI or saving. The existing tailored PDF button uses the saved job CV when one exists. Custom LaTeX layout is not retained in these Markdown job copies. If an older job has no saved posting description, manual editing, saving and PDF download remain available, while AI tailoring is disabled.

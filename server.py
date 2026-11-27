@@ -46,6 +46,7 @@ GMAIL_PENDING = {}
 SOURCE_PREVIEWS = {}
 RESCORE_PLANS = {}
 GMAIL_SYNC = threading.Lock()
+JOB_CV_BUSY = set()
 
 
 def init_data():
@@ -67,6 +68,7 @@ def init_data():
             score INTEGER, status TEXT, analysis TEXT, found_at TEXT,
             applied_at TEXT, follow_up_at TEXT)''')
         dedup.init(con)
+        con.execute('CREATE TABLE IF NOT EXISTS job_cvs(job_id TEXT PRIMARY KEY, cv TEXT NOT NULL, revision INTEGER NOT NULL, base_fingerprint TEXT NOT NULL, updated_at TEXT NOT NULL)')
 
 
 @contextmanager
@@ -245,6 +247,41 @@ def auth_status():
         return {'ready': False, 'message': 'Codex status check timed out. Try again.'}
 
 
+def job_cv_context(job_id):
+    if not isinstance(job_id, str) or not job_id or len(job_id) > 500:
+        raise ValueError('Choose a job first.')
+    with connect() as con:
+        row = con.execute('SELECT id,title,company,location FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if not row:
+            raise FileNotFoundError('Job not found')
+        job = dict(row)
+        descriptions = []
+        for item in con.execute('SELECT payload FROM job_sources WHERE job_id=?', (job_id,)):
+            try:
+                payload = json.loads(item[0])
+                description = payload.get('description')
+                if isinstance(description, str) and description.strip():
+                    descriptions.append(description)
+            except (ValueError, AttributeError):
+                pass
+        job['description'] = max(descriptions, key=len, default='')
+        saved = con.execute('SELECT cv,revision,base_fingerprint,updated_at FROM job_cvs WHERE job_id=?', (job_id,)).fetchone()
+    return job, dict(saved) if saved else None
+
+
+def load_job_cv(job_id, from_base=False):
+    job, saved = job_cv_context(job_id)
+    base = cv_source.active_markdown(DATA)
+    fingerprint = hashlib.sha256(base.encode()).hexdigest()
+    if saved and not from_base:
+        return dict(saved, saved=True, origin='saved job CV', base_changed=saved['base_fingerprint'] != fingerprint,
+                    description_available=bool(job['description']))
+    origin, text = 'base CV', base
+    return {'cv': text, 'revision': saved['revision'] if saved else 0, 'base_fingerprint': fingerprint,
+            'updated_at': saved['updated_at'] if saved else None, 'saved': False, 'origin': origin,
+            'base_changed': False, 'description_available': bool(job['description'])}
+
+
 def job_rows(query):
     conditions, params = ["id NOT IN (SELECT duplicate_id FROM duplicate_links)", "id NOT IN (SELECT job_id FROM feedback WHERE decision='dismissed')"], []
     if query.get('review', ['0'])[0] != '1' and query.get('status', [''])[0] in ('shortlisted', 'applied', 'skipped', 'low_score', 'needs_review'):
@@ -376,6 +413,8 @@ class Handler(BaseHTTPRequestHandler):
                 cv = cv_source.load(DATA)
                 return self.reply({'config': json.loads((DATA / 'config.json').read_text()),
                                    'cv': cv['source'], 'cv_format': cv['format']})
+            if parsed.path == '/api/job-cv':
+                return self.reply(load_job_cv(query.get('id', [''])[0], query.get('base', ['0'])[0] == '1'))
             if parsed.path == '/api/draft':
                 job_id = query.get('id', [''])[0]
                 with connect() as con:
@@ -384,7 +423,9 @@ class Handler(BaseHTTPRequestHandler):
                 name = re.sub(r'[^a-zA-Z0-9_-]+', '-', job_id)[:80]
                 target = DATA / 'output' / name / 'application.md'
                 text = target.read_text(encoding='utf-8') if target.is_file() else ''
-                return self.reply({'text': text})
+                with connect() as con:
+                    has_job_cv = bool(con.execute('SELECT 1 FROM job_cvs WHERE job_id=?', (job_id,)).fetchone())
+                return self.reply({'text': text, 'has_job_cv': has_job_cv})
             if parsed.path == '/api/export':
                 stream = io.StringIO(newline='')
                 writer = csv.writer(stream)
@@ -535,6 +576,43 @@ class Handler(BaseHTTPRequestHandler):
                 except (RuntimeError, OSError) as exc:
                     return self.reply({'error': str(exc)}, 502)
                 return self.reply({'result': result, 'agent': agent_stamp(cfg, stage)})
+            if path in ('/api/job-cv/save', '/api/job-cv/generate', '/api/job-cv/download'):
+                job_id = body.get('id')
+                try:
+                    job, saved = job_cv_context(job_id)
+                except FileNotFoundError:
+                    return self.reply({'error': 'Job not found'}, 404)
+                text = cv_source.as_markdown(body.get('cv'), 'md')
+                if path.endswith('/download'):
+                    from cv_pdf import render
+                    name = re.sub(r'[^a-zA-Z0-9_-]+', '-', job_id)[:50]
+                    return self.reply(render(text), content_type='application/pdf', filename=f'job-cv-{name}.pdf')
+                if path.endswith('/generate'):
+                    with LOCK:
+                        if job_id in JOB_CV_BUSY:
+                            raise ValueError('A CV proposal is already being generated for this job.')
+                        config = json.loads((DATA / 'config.json').read_text(encoding='utf-8'))
+                        JOB_CV_BUSY.add(job_id)
+                    try:
+                        from cv_review import tailor_job_cv
+                        result = tailor_job_cv(config, text, job, body.get('prompt', ''))
+                    except (RuntimeError, OSError) as error:
+                        return self.reply({'error': str(error)}, 502)
+                    finally:
+                        with LOCK:
+                            JOB_CV_BUSY.discard(job_id)
+                    return self.reply(result)
+                revision, fingerprint = body.get('revision'), body.get('base_fingerprint')
+                if type(revision) is not int or revision < 0 or not isinstance(fingerprint, str) or not re.fullmatch(r'[a-f0-9]{64}', fingerprint):
+                    raise ValueError('Reload this job CV before saving.')
+                with LOCK:
+                    with connect() as con:
+                        current = con.execute('SELECT revision FROM job_cvs WHERE job_id=?', (job_id,)).fetchone()
+                        if (current[0] if current else 0) != revision:
+                            return self.reply({'error': 'This job CV changed in another window. Reopen it before saving; your current text has not been overwritten.'}, 409)
+                        updated = datetime.now().isoformat(timespec='seconds')
+                        con.execute('INSERT OR REPLACE INTO job_cvs VALUES(?,?,?,?,?)', (job_id,text,revision+1,fingerprint,updated))
+                return self.reply({'ok': True, 'revision': revision+1, 'updated_at': updated})
             if path == '/api/cv/review':
                 from cv_review import review
                 config = json.loads((DATA / 'config.json').read_text(encoding='utf-8'))
@@ -554,6 +632,12 @@ class Handler(BaseHTTPRequestHandler):
                 with connect() as con:
                     if not con.execute('SELECT id FROM jobs WHERE id=?', (job_id,)).fetchone():
                         return self.reply({'error': 'Job not found'}, 404)
+                with connect() as con:
+                    saved_cv = con.execute('SELECT cv FROM job_cvs WHERE job_id=?', (job_id,)).fetchone()
+                if saved_cv:
+                    from cv_pdf import render
+                    name = re.sub(r'[^a-zA-Z0-9_-]+', '-', job_id)[:80]
+                    return self.reply(render(saved_cv[0]), content_type='application/pdf', filename=f'tailored-cv-{name}.pdf')
                 name = re.sub(r'[^a-zA-Z0-9_-]+', '-', job_id)[:80]
                 target = DATA / 'output' / name / 'application.md'
                 if not target.is_file():

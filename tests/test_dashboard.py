@@ -282,6 +282,56 @@ class DashboardTests(unittest.TestCase):
                                           {'url': 'https://jobs.lever.co.evil.test/example'})[0], 400)
             self.assertEqual(fetch.call_count, 3)
 
+    def test_job_cv_isolated_save_conflict_and_base_changes(self):
+        self.seed()
+        base = (self.root / 'cv.md').read_bytes()
+        initial = self.request('/api/job-cv?id=one')[1]
+        self.assertFalse(initial['saved'])
+        body = dict(id='one', cv='# Candidate\nReal frontend experience', revision=0,
+                    base_fingerprint=initial['base_fingerprint'])
+        self.assertEqual(self.request('/api/job-cv/save', body)[0], 200)
+        self.assertEqual(self.request('/api/job-cv/save', dict(body, cv='stale edit'))[0], 409)
+        self.assertEqual(self.request('/api/job-cv?id=one')[1]['cv'], body['cv'])
+        self.assertEqual((self.root / 'cv.md').read_bytes(), base)
+        (self.root / 'cv.md').write_text('# Changed base CV')
+        saved = self.request('/api/job-cv?id=one')[1]
+        self.assertTrue(saved['base_changed'])
+        self.assertEqual(saved['cv'], body['cv'])
+        self.assertEqual(self.request('/api/job-cv?id=one&base=1')[1]['cv'], '# Changed base CV')
+        self.assertEqual(self.request('/api/job-cv/save', dict(body,id='missing'))[0], 404)
+        with patch('cv_pdf.render', return_value=b'%PDF-synthetic') as render:
+            self.assertEqual(self.request('/api/cv/pdf', {'id':'one'})[0], 200)
+            render.assert_called_once_with(body['cv'])
+        with patch('cv_pdf.render', return_value=b'%PDF-synthetic') as render:
+            self.assertEqual(self.request('/api/job-cv/download', {'id':'one','cv':'Unsaved text'})[0],200)
+            render.assert_called_once_with('Unsaved text')
+        self.assertEqual(self.request('/api/job-cv?id=one')[1]['cv'], body['cv'])
+
+    def test_job_cv_ai_proposal_uses_posting_and_never_autosaves(self):
+        self.seed()
+        with server.connect() as con:
+            con.execute('INSERT OR REPLACE INTO job_sources VALUES(?,?,?,?,?)',
+                        ('source','one','https://example.com',None,json.dumps({'description':'Vue and Nuxt frontend role'})))
+        base = (self.root / 'cv.md').read_bytes()
+        with patch('cv_review.ask_ai', return_value=json.dumps({'cv':'# Candidate\nReact experience','notes':['Vue experience is undocumented.']})) as ask:
+            status, proposal = self.request('/api/job-cv/generate', {'id':'one','cv':'# Candidate\nReact experience','prompt':'Emphasize transferable skills'})
+            self.assertEqual(status,200)
+            self.assertIn('React',proposal['cv'])
+            self.assertEqual(ask.call_args.kwargs['stage'],'drafting')
+            self.assertIn('Never turn React/Next',ask.call_args.args[1])
+            self.assertIn('Vue and Nuxt',ask.call_args.args[2])
+        self.assertFalse(self.request('/api/job-cv?id=one')[1]['saved'])
+        self.assertEqual((self.root / 'cv.md').read_bytes(),base)
+        with patch('cv_review.ask_ai',return_value='[]'):
+            self.assertEqual(self.request('/api/job-cv/generate', {'id':'one','cv':'Valid CV'})[0],400)
+        self.assertNotIn('one',server.JOB_CV_BUSY)
+
+    def test_job_cv_missing_description_does_not_call_ai(self):
+        self.seed()
+        with patch('cv_review.ask_ai') as ask:
+            self.assertEqual(self.request('/api/job-cv/generate',{'id':'one','cv':'Valid CV'})[0],400)
+            ask.assert_not_called()
+
     def seed(self):
         with server.connect() as con:
             con.execute('INSERT INTO jobs(id,title,company,location,url,score,status,analysis,found_at) VALUES(?,?,?,?,?,?,?,?,?)',
